@@ -1,34 +1,9 @@
 import { TODAY_WORK } from './dates.ts'
+import { NOBODY, type Item, type Items, type Plan } from './items.ts'
 
-export const STATUSES = ['todo', 'doing', 'review', 'done'] as const
-export type Status = (typeof STATUSES)[number]
-export const STATUS_NAMES: Record<Status, string> = { todo: 'To do', doing: 'In progress', review: 'In review', done: 'Done' }
-
-export const PRIORITIES = ['urgent', 'high', 'medium', 'low'] as const
-export type Priority = (typeof PRIORITIES)[number]
-export const PRIORITY_NAMES: Record<Priority, string> = { urgent: 'Urgent', high: 'High', medium: 'Medium', low: 'Low' }
-
-export const OWNERS = ['Maya', 'Tomas', 'Ines', 'Kofi', 'Lena', 'Arjun', 'Yuki', 'Nobody'] as const
-export type Owner = (typeof OWNERS)[number]
-
-export const STREAMS = ['Design', 'Electronics', 'Optics', 'Firmware', 'Suppliers', 'Testing', 'Packaging', 'Launch'] as const
-export type Stream = (typeof STREAMS)[number]
-
-export type Item = {
-  id: number
-  title: string
-  stream: Stream
-  status: Status
-  owner: Owner
-  priority: Priority
-  /** First working day, or null when nobody has planned it. */
-  start: number | null
-  /** Length in working days. */
-  len: number
-  milestone: boolean
-  deps: number[]
-  order: number
-}
+const OWNERS = ['Maya', 'Tomas', 'Ines', 'Kofi', 'Lena', 'Arjun', 'Yuki', NOBODY]
+const STREAMS = ['Design', 'Electronics', 'Optics', 'Firmware', 'Suppliers', 'Testing', 'Packaging', 'Launch'] as const
+type Stream = (typeof STREAMS)[number]
 
 /** The part whose late delivery holds everything up. */
 export const LATE_ONE = 'First batch of diffusers'
@@ -107,18 +82,18 @@ function randomness(seed: number) {
   }
 }
 
-export function makeItems(today = TODAY_WORK): Map<number, Item> {
+export function makeItems(today = TODAY_WORK): Items {
   const rand = randomness(11)
   const pick = <T,>(list: readonly T[]) => list[Math.floor(rand() * list.length)]
   const list: Item[] = []
   const byTitle = new Map<string, Item>()
-  const people: Record<Stream, Owner[]> = {
+  const people: Record<Stream, string[]> = {
     Design: ['Maya', 'Lena'], Electronics: ['Tomas', 'Arjun'], Optics: ['Ines', 'Maya'], Firmware: ['Arjun', 'Yuki'],
     Suppliers: ['Kofi', 'Kofi', 'Tomas'], Testing: ['Ines', 'Tomas', 'Yuki'], Packaging: ['Lena', 'Maya'], Launch: ['Yuki', 'Lena', 'Kofi'],
   }
   const add = (title: string, stream: Stream, start: number | null, len: number, deps: number[], milestone = false) => {
     const item: Item = {
-      id: list.length + 1, title, stream, status: 'todo', owner: rand() < 0.07 ? 'Nobody' : pick(people[stream]),
+      id: list.length + 1, title, stream, status: 'todo', owner: rand() < 0.07 ? NOBODY : pick(people[stream]),
       priority: rand() < 0.08 ? 'urgent' : rand() < 0.3 ? 'high' : rand() < 0.65 ? 'medium' : 'low',
       start, len, milestone, deps, order: 0,
     }
@@ -187,4 +162,22 @@ export function makeItems(today = TODAY_WORK): Map<number, Item> {
   // Starting order: by date within each group, with the unplanned ones last.
   ;[...list].sort((a, b) => (a.start ?? 1e9) - (b.start ?? 1e9) || a.id - b.id).forEach((i, n) => (i.order = n))
   return new Map(list.map((i) => [i.id, i]))
+}
+
+export function demoPlan(): Plan {
+  const items = makeItems()
+  return { name: 'Lamp launch', items, owners: OWNERS, streams: [...STREAMS], goal: [...items.values()].find((i) => i.title === LAUNCH)!.id }
+}
+
+/** The same launch many times over, to feel how everything behaves with a lot in it. */
+export function largePlan(size = 50_000): Plan {
+  const base = [...makeItems().values()]
+  const items: Items = new Map()
+  for (let c = 0; items.size < size; c++)
+    for (const i of base) {
+      if (items.size >= size) break
+      const by = c * base.length
+      items.set(by + i.id, { ...i, id: by + i.id, title: `${i.title}, lamp ${c + 1}`, deps: i.deps.map((d) => d + by), order: by + i.order })
+    }
+  return { name: 'Size test', items, owners: OWNERS, streams: [...STREAMS], goal: null }
 }

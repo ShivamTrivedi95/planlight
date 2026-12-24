@@ -39,24 +39,37 @@ export function reschedule(items: Map<number, Planned>, seeds: Map<number, Span>
   return moved
 }
 
+/** The ids in an order where everything comes after what it waits for. Items in a loop are left out. */
+export function sequence(items: ReadonlyMap<number, { deps: number[] }>, next: Map<number, number[]>): number[] {
+  const left = new Map<number, number>()
+  const out: number[] = []
+  for (const [id, i] of items) if (i.deps.length) left.set(id, i.deps.length); else out.push(id)
+  for (let n = 0; n < out.length; n++)
+    for (const f of next.get(out[n]) ?? []) {
+      const l = left.get(f)! - 1
+      left.set(f, l)
+      if (!l) out.push(f)
+    }
+  return out
+}
+
 /** Working days each item can slip before the last date moves. Zero means it decides the end date. */
 export function slack(items: Map<number, Planned>): Map<number, number> {
   const next = followers(items)
   let end = -Infinity
   for (const i of items.values()) if (i.start !== null) end = Math.max(end, i.start + i.len)
+  // From the end of the plan backwards, so a chain of any length is fine.
   const latest = new Map<number, number>()
-  const latestEnd = (id: number): number => {
-    const known = latest.get(id)
-    if (known !== undefined) return known
+  const order = sequence(items, next)
+  for (let n = order.length - 1; n >= 0; n--) {
     let e = end
-    for (const n of next.get(id) ?? []) {
-      const item = items.get(n)!
-      if (item.start !== null) e = Math.min(e, latestEnd(n) - item.len)
+    for (const f of next.get(order[n]) ?? []) {
+      const item = items.get(f)!
+      if (item.start !== null) e = Math.min(e, (latest.get(f) ?? end) - item.len)
     }
-    latest.set(id, e)
-    return e
+    latest.set(order[n], e)
   }
   const out = new Map<number, number>()
-  for (const i of items.values()) if (i.start !== null) out.set(i.id, latestEnd(i.id) - i.start - i.len)
+  for (const i of items.values()) if (i.start !== null) out.set(i.id, (latest.get(i.id) ?? end) - i.start - i.len)
   return out
 }
