@@ -1,0 +1,56 @@
+// The whole story without a mouse.
+import { start } from './setup.mjs'
+const { page, check, done, id, st, settle } = await start()
+const k = async (...keys) => { for (const x of keys) await page.keyboard.press(x) }
+const on = () => page.evaluate(() => Number(document.activeElement?.closest('[data-item]')?.dataset.item) || null)
+const text = () => page.evaluate(() => document.activeElement?.getAttribute('aria-label') ?? document.activeElement?.textContent ?? '')
+const late = await id('First batch of diffusers'), launch = await id('Launch day')
+const start0 = await st(`(s) => [s.items.get(${late}).start, s.items.get(${launch}).start]`)
+
+await k('Tab'); check('first Tab offers a way past the header', /Skip/.test(await text()))
+await k('Enter'); const first = await on(); check('and it lands on an item', first !== null)
+await k('ArrowDown', 'ArrowDown'); check('arrows move real focus', (await on()) !== first && (await on()) === (await st('(s) => s.focus')))
+await k('End'); check('End goes to the last item, and it is on screen', await page.evaluate(() => { const r = document.activeElement.getBoundingClientRect(); return !!document.activeElement.querySelector('[data-title]') && r.bottom <= innerHeight && r.top > 0 }))
+await k('Home', 'Space', 'Shift+ArrowDown', 'Shift+ArrowDown'); check('Space and Shift+arrows select', (await st('(s) => s.selected.size')) === 3)
+await k('Escape'); check('Escape clears the selection', (await st('(s) => s.selected.size')) === 0)
+const here = await on(); await k('Tab'); check('Tab goes into the item', /Select|Status/.test(await text()) && (await on()) === here, await text())
+await k('Shift+Tab')
+
+// Find the late supplier, look at it in the Gantt, move it, undo it from the board
+await k('/'); await page.keyboard.type('diffusers is:late'); await k('Tab')
+for (let i = 0; i < 14 && (await on()) === null; i++) await k('Tab')
+check('Tab reaches the filtered item', (await on()) === late)
+await k('3'); await settle(); check('focus survives the switch to the Gantt', (await on()) === late)
+await k('Alt+ArrowRight', 'Alt+ArrowRight'); await settle(100)
+const moved = await st(`(s) => [s.items.get(${late}).start, s.items.get(${launch}).start]`)
+check('Alt+arrow moves the bar and launch day', moved[0] === start0[0] + 2 && moved[1] === start0[1] + 2)
+check('and says so', /launch is now/.test(await page.locator('.toast').innerText()), await page.locator('.toast').innerText())
+await k('Alt+Shift+ArrowRight'); check('Alt+Shift+arrow makes it longer', (await st(`(s) => s.items.get(${late}).len`)) === 16)
+await k('2'); await settle(); await k('z', 'z', 'z'); await settle()
+check('undone from the board', JSON.stringify(await st(`(s) => [s.items.get(${late}).start, s.items.get(${launch}).start]`)) === JSON.stringify(start0) && (await on()) === late)
+
+// Change it with letters, on the board and through its menu
+await k('s'); check('S opens the status menu', (await page.locator('[role=menu]').count()) === 1)
+await k('ArrowDown', 'ArrowDown', 'Enter'); await settle()
+check('status set, focus back on the item', (await st(`(s) => s.items.get(${late}).status`)) === 'done' && (await on()) === late, `${await st(`(s) => s.items.get(${late}).status`)} ${await on()}`)
+await k('z'); await settle(200)
+await k('/'); await k('Control+a', 'Backspace'); await k('Escape'); await settle(100)
+await page.evaluate((i) => window.views.focusItem(i, false, true), late)
+await k('Alt+ArrowRight'); await settle(); check('Alt+arrow moves a card a column', (await st(`(s) => s.items.get(${late}).status`)) === 'review' && (await on()) === late)
+await k('Alt+ArrowDown'); await settle(200); check('Alt+down reorders', /is now \d+ of/.test(await page.locator('.toast').innerText()))
+await k('F6'); check('F6 reaches the message', await page.evaluate(() => !!document.activeElement.closest('.toasts')))
+await k('F6'); check('and F6 again goes back to the item', (await on()) === late)
+await k('z', 'z'); await settle()
+
+// The panel
+await page.evaluate((i) => window.views.focusItem(i, false, true), late)
+await k('Enter'); await settle(200); check('Enter opens the item and goes in', await page.evaluate(() => !!document.activeElement.closest('.panel')))
+for (let i = 0; i < 12 && !(await page.evaluate(() => document.activeElement.getAttribute('role') === 'spinbutton')); i++) await k('Tab')
+const pastBefore = await st('(s) => s.past.length')
+await k('ArrowUp', 'ArrowUp', 'Tab', 'Tab', 'Tab', 'Tab'); await settle(100)
+check('typing a date is one change, made on leaving', (await st('(s) => s.past.length')) === pastBefore + 1, `${(await st('(s) => s.past.length')) - pastBefore}`)
+await k('Escape'); await settle(200); check('Escape closes it and returns to the item', (await st('(s) => s.open')) === false && (await on()) === late)
+await k('?'); await settle(200); check('? opens the guide', await page.locator('.guide').isVisible())
+await k('Escape'); await settle(300); check('Escape closes the guide', (await page.locator('.guide').count()) === 0)
+await page.evaluate(() => window.views.set({ letters: false })); await k('1'); check('letters can be switched off', (await st('(s) => s.view')) === 'board')
+await done()
