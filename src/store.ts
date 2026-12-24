@@ -1,31 +1,49 @@
 import { useSyncExternalStore } from 'react'
 import { flushSync } from 'react-dom'
-import { LAUNCH, makeItems, OWNERS, PRIORITIES, STATUSES, STATUS_NAMES, STREAMS, type Item, type Status } from './data.ts'
+import { arrangement, SORT_NAMES, totals, type GroupBy, type Shown, type Sort, type SortBy } from './engine/arrange.ts'
+import { shortDate, toDay } from './engine/dates.ts'
+import { demoPlan } from './engine/demo.ts'
+import { namesIn, NOBODY, STATUS_NAMES, type Item, type Items, type Plan, type Status } from './engine/items.ts'
+import { placeOf, places } from './engine/places.ts'
+import { parseFilter } from './engine/query.ts'
+import { followers, reschedule, type Span } from './engine/schedule.ts'
 import { capture, flash, glide, itemEl, reveal, travel, type Snapshot } from './motion.ts'
-import { shortDate, toDay } from './dates.ts'
-import { isLate, parseFilter } from './query.ts'
-import { reschedule, type Span } from './schedule.ts'
+import { arrival, placeNext } from './rows.ts'
+import { screen } from './screen.ts'
 
 export const VIEWS = ['list', 'board', 'gantt'] as const
 export type View = (typeof VIEWS)[number]
-export type GroupBy = 'status' | 'stream' | 'owner'
-export type SortBy = 'manual' | 'date' | 'priority' | 'title'
-type Items = Map<number, Item>
-type Change = { label: string; before: Items; after: Items }
+/** Null means the item isn't there on that side: it was added, or deleted. */
+type Rows = Map<number, Item | null>
+type Change = { label: string; before: Rows; after: Rows }
 export type Toast = { text: string; action?: { label: string; run: () => void } }
 export type Field = 'status' | 'priority' | 'owner'
 
+export const COLUMNS = { id: 'Ref', title: 'Name', status: 'Status', priority: 'Priority', owner: 'Owner', stream: 'Team', start: 'Start', date: 'Due', len: 'Days', timeline: 'Timeline' }
+export type ColumnId = keyof typeof COLUMNS
+
 export type State = {
+  /** Counts up with every plan opened, so views know to start afresh. */
+  plan: number
+  name: string
   items: Items
+  owners: readonly string[]
+  streams: readonly string[]
+  goal: number | null
   view: View
   filter: string
   group: GroupBy
-  sort: SortBy
+  /** What comes first, then what settles ties. Empty means by hand. */
+  sorts: readonly Sort[]
   selected: ReadonlySet<number>
   focus: number | null
   /** Whether the item is open, and what opened it. */
   open: false | 'press' | 'key'
   collapsed: ReadonlySet<string>
+  /** Columns switched off in the list. */
+  hidden: ReadonlySet<ColumnId>
+  /** Columns in the order they're shown. */
+  columns: readonly ColumnId[]
   /** Items an edit pushed out of the filter. They stay, dimmed, until the filter changes. */
   held: ReadonlySet<number>
   past: Change[]
@@ -35,17 +53,45 @@ export type State = {
   /** Shortcuts like J, S and Z. Off for people whose speech software or switches trigger them by accident. */
   letters: boolean
   guide: boolean
+  /** The item whose name is being typed in the list, and whether it was only just added. */
+  editing: { id: number; fresh: boolean } | null
+  /** The window that's open in the middle. */
+  dialog: 'commands' | 'import' | 'versions' | null
+  /** The sidebar beside the work, where there's room for it. */
+  sidebar: boolean
+  /** The sidebar over the work, where there isn't. */
+  drawer: boolean
+  foldedSections: ReadonlySet<string>
   /** Width of one day in the Gantt. */
   zoom: number
   critical: boolean
-  /** Items close enough to the screen to be worth drawing. The rest are empty boxes of the right height. */
-  near: ReadonlySet<number>
 }
 
+const START = { filter: '', selected: new Set<number>(), focus: null, open: false, collapsed: new Set<string>(), held: new Set<number>(), past: [], future: [], menu: null, editing: null, critical: false, drawer: false } satisfies Partial<State>
 let state: State = {
-  items: makeItems(), view: 'list', filter: '', group: 'status', sort: 'manual', selected: new Set(), focus: null, open: false,
-  collapsed: new Set(), held: new Set(), past: [], future: [], menu: null, letters: true, guide: false, zoom: 14, critical: false, near: new Set(),
+  ...START, ...demoPlan(), plan: 1, view: 'list', group: 'status', sorts: [],
+  hidden: new Set(['start', 'len']), columns: Object.keys(COLUMNS) as ColumnId[], letters: true, guide: false, dialog: null, zoom: 14, sidebar: true, foldedSections: new Set(),
 }
+/* Preferences outlast a refresh. The plan itself doesn't yet. */
+const SAVED = 'steadline'
+type Saved = { hidden?: ColumnId[]; columns?: ColumnId[]; letters?: boolean; sidebar?: boolean; foldedSections?: string[] }
+try {
+  const p = JSON.parse(localStorage.getItem(SAVED) ?? '{}') as Saved
+  const real = (list?: ColumnId[]) => list?.filter((c) => c in COLUMNS)
+  const columns = real(p.columns)
+  if (p.hidden) state.hidden = new Set(real(p.hidden))
+  if (columns) state.columns = [...new Set([...columns, ...state.columns])]
+  if (typeof p.letters === 'boolean') state.letters = p.letters
+  if (typeof p.sidebar === 'boolean') state.sidebar = p.sidebar
+  if (Array.isArray(p.foldedSections)) state.foldedSections = new Set(p.foldedSections)
+} catch { /* Private windows can refuse storage. Everything still works, it just isn't remembered. */ }
+type Preferences = Partial<Pick<State, 'hidden' | 'columns' | 'letters' | 'sidebar' | 'foldedSections'>>
+export function prefer(patch: Preferences | ((s: State) => Preferences)) {
+  set(typeof patch === 'function' ? patch(state) : patch)
+  const { hidden, columns, letters, sidebar, foldedSections } = state
+  try { localStorage.setItem(SAVED, JSON.stringify({ hidden: [...hidden], columns, letters, sidebar, foldedSections: [...foldedSections] })) } catch { /* As above. */ }
+}
+
 const listeners = new Set<() => void>()
 export const get = () => state
 export function set(patch: Partial<State>) {
@@ -60,38 +106,28 @@ export const useStore = () =>
 
 /* What's on screen, in order. The same answer for every view. */
 
-export type Group = { key: string; label: string; items: Item[] }
-const SORTS: Record<SortBy, (a: Item, b: Item) => number> = {
-  manual: (a, b) => a.order - b.order,
-  date: (a, b) => (a.start ?? 1e9) + a.len - ((b.start ?? 1e9) + b.len) || a.order - b.order,
-  priority: (a, b) => PRIORITIES.indexOf(a.priority) - PRIORITIES.indexOf(b.priority) || a.order - b.order,
-  title: (a, b) => a.title.localeCompare(b.title),
-}
-export const compare = (sort: SortBy) => SORTS[sort]
-const GROUPS: Record<GroupBy, readonly string[]> = { status: STATUSES, stream: STREAMS, owner: OWNERS }
-
-export type Shown = { groups: Group[]; count: number; matches: (i: Item) => boolean; unknown: string[] }
-let memo: { items: Items; filter: string; group: GroupBy; sort: SortBy; held: ReadonlySet<number>; value: Shown } | null = null
+let memo: { of: State; value: Shown } | null = null
 export function shown(s: State = state): Shown {
-  if (memo && memo.items === s.items && memo.filter === s.filter && memo.group === s.group && memo.sort === s.sort && memo.held === s.held) return memo.value
-  const { test, unknown } = parseFilter(s.filter)
-  const buckets = new Map<string, Item[]>(GROUPS[s.group].map((k) => [k, []]))
-  let count = 0
-  for (const i of s.items.values())
-    if (test(i) || s.held.has(i.id)) {
-      buckets.get(i[s.group])!.push(i)
-      count++
-    }
-  const groups = [...buckets].map(([key, items]) => ({
-    key, items: items.sort(SORTS[s.sort]), label: s.group === 'status' ? STATUS_NAMES[key as Status] : key,
-  }))
-  const value = { groups, count, matches: test, unknown }
-  memo = { items: s.items, filter: s.filter, group: s.group, sort: s.sort, held: s.held, value }
+  const m = memo?.of
+  if (m && m.items === s.items && m.filter === s.filter && m.group === s.group && m.sorts === s.sorts && m.held === s.held && m.owners === s.owners && m.streams === s.streams) return memo!.value
+  const value = arrangement(s)
+  memo = { of: s, value }
   return value
 }
 export const foldKey = (s: State, key: string) => `${s.group}:${key}`
+let line: { of: Shown; collapsed: State['collapsed']; items: Item[]; at: Map<number, number> } | null = null
+function inLine(s: State) {
+  const of = shown(s)
+  if (line?.of !== of || line.collapsed !== s.collapsed) {
+    const items = of.groups.flatMap((g) => (s.collapsed.has(foldKey(s, g.key)) ? [] : g.items))
+    line = { of, collapsed: s.collapsed, items, at: new Map(items.map((i, n) => [i.id, n])) }
+  }
+  return line
+}
 /** Every item that isn't inside a folded group, top to bottom. */
-export const inOrder = (s: State = state) => shown(s).groups.flatMap((g) => (s.collapsed.has(foldKey(s, g.key)) ? [] : g.items))
+export const inOrder = (s: State = state) => inLine(s).items
+/** Where an item is in that order, or undefined if it's out of sight. */
+export const indexOf = (id: number, s: State = state) => inLine(s).at.get(id)
 
 /* Changes. Everything goes through commit, so everything can be undone from anywhere. */
 
@@ -107,19 +143,60 @@ function keepFocus(run: () => void) {
   if (inside && state.focus !== null && !document.activeElement?.closest('[data-item]')) itemEl(state.focus)?.focus({ preventScroll: true })
 }
 
-function apply(rows: Items) {
+function apply(rows: Rows) {
   const items = new Map(state.items)
-  for (const [id, i] of rows) items.set(id, i)
   const { test } = parseFilter(state.filter)
   const held = new Set(state.held)
-  for (const [id, i] of rows) if (!test(i) && test(state.items.get(id)!)) held.add(id)
-  set({ items, held })
+  const selected = new Set(state.selected)
+  let gone = false
+  for (const [id, i] of rows) {
+    const was = state.items.get(id)
+    if (i) {
+      items.set(id, i)
+      if (!test(i) && (!was || test(was))) held.add(id)
+    } else {
+      gone = true
+      items.delete(id)
+      held.delete(id)
+      selected.delete(id)
+    }
+  }
+  const patch: Partial<State> = { items, held }
+  if (gone) {
+    patch.selected = selected
+    patch.editing = null
+    // Your place moves to the next item that's still there.
+    if (state.focus !== null && !items.has(state.focus)) {
+      const at = indexOf(state.focus) ?? 0
+      const order = inOrder()
+      patch.focus = (order.slice(at).find((i) => items.has(i.id)) ?? order.slice(0, at).findLast((i) => items.has(i.id)))?.id ?? null
+      patch.open = false
+    }
+  }
+  const names = namesIn([...rows.values()].filter((i) => i !== null), state.owners, state.streams)
+  if (names.owners.length > state.owners.length) patch.owners = names.owners
+  if (names.streams.length > state.streams.length) patch.streams = names.streams
+  set(patch)
+}
+
+/** Makes a change that can be undone. `and` is what else should be true once it's made. */
+function record(label: string, before: Rows, after: Rows, from?: Snapshot, and?: Partial<State>) {
+  const places = capture()
+  for (const [id, l] of from ?? []) places.set(id, l)
+  keepFocus(() => {
+    flushSync(() => {
+      set({ past: [...state.past, { label, before, after }], future: [] })
+      apply(after)
+      if (and) set(and)
+    })
+  })
+  glide(places)
 }
 
 /** `from` lets a drop start from where the pointer let go instead of the old place. */
 export function commit(label: string, patches: Map<number, Partial<Item>>, from?: Snapshot) {
-  const before: Items = new Map()
-  const after: Items = new Map()
+  const before: Rows = new Map()
+  const after: Rows = new Map()
   for (const [id, patch] of patches) {
     const old = state.items.get(id)!
     if (!Object.entries(patch).some(([k, v]) => old[k as keyof Item] !== v)) continue
@@ -127,16 +204,102 @@ export function commit(label: string, patches: Map<number, Partial<Item>>, from?
     after.set(id, { ...old, ...patch })
   }
   if (!after.size) return false
-  const places = capture()
-  for (const [id, l] of from ?? []) places.set(id, l)
-  keepFocus(() => {
-    flushSync(() => {
-      set({ past: [...state.past, { label, before, after }], future: [] })
-      apply(after)
-    })
-  })
-  glide(places)
+  record(label, before, after, from)
   return true
+}
+
+let topId = 0
+let topOf = 0
+/** A number no item has had, not even a deleted one, because undo may bring it back. */
+function nextId() {
+  if (topOf !== state.plan) { topOf = state.plan; topId = 0; for (const id of state.items.keys()) topId = Math.max(topId, id) }
+  return topId + 1
+}
+
+/** Adds items that were read from somewhere else. */
+export function addItems(items: Item[], label: string) {
+  if (!items.length) return
+  topId = Math.max(nextId() - 1, ...items.slice(-1).map((i) => i.id))
+  record(label, new Map(items.map((i) => [i.id, null])), new Map(items.map((i) => [i.id, i])), undefined, { focus: items[0].id })
+  goTo(items[0].id)
+  say(`Added ${many(items.length)}`, undoable)
+}
+/** Where new items start counting from. */
+export const nextFree = () => { const id = nextId(); let place = -1; for (const i of state.items.values()) place = Math.max(place, i.order); return { id, place: Math.floor(place) + 1 } }
+
+/** A new item under the one you're on, in the same group, ready to be named. */
+export function addItem() {
+  const at = state.focus === null ? undefined : state.items.get(state.focus)
+  const id = nextId()
+  const group = shown().groups.find((g) => at && g.key === at[state.group]) ?? shown().groups[0]
+  const below = at && group.items[group.items.indexOf(at) + 1]
+  const order = !at ? (group.items[0]?.order ?? 0) - 1 : below && below.order > at.order ? (at.order + below.order) / 2 : at.order + 0.5
+  const item: Item = { id, title: 'New item', stream: at?.stream ?? state.streams[0] ?? 'No team', status: 'todo', owner: NOBODY, priority: 'medium', start: null, len: 1, milestone: false, deps: [], order }
+  if (group) Object.assign(item, { [state.group]: group.key })
+  // In a team's or a person's place, a new item is theirs.
+  const here = placeOf(places(state), state.filter)
+  if (here?.id.startsWith('team ')) item.stream = here.name
+  if (here?.id.startsWith('owner ')) item.owner = here.name
+  topId = id
+  const inList = state.view === 'list' && innerWidth >= 600
+  const k = foldKey(state, item[state.group])
+  record('new item', new Map([[id, null]]), new Map([[id, item]]), undefined, {
+    focus: id, selected: new Set(), collapsed: new Set([...state.collapsed].filter((c) => c !== k)), ...(inList ? { editing: { id, fresh: true } } : { open: 'key' as const }),
+  })
+  reveal(id)
+}
+
+/** Deletes items, and the links to them, as one change. */
+export function removeItems(ids: number[]) {
+  const gone = new Set(ids)
+  const before: Rows = new Map()
+  const after: Rows = new Map()
+  const next = followers(state.items)
+  for (const id of ids) {
+    before.set(id, state.items.get(id)!)
+    after.set(id, null)
+    for (const f of next.get(id) ?? []) {
+      if (gone.has(f) || after.has(f)) continue
+      const i = state.items.get(f)!
+      before.set(f, i)
+      after.set(f, { ...i, deps: i.deps.filter((d) => !gone.has(d)) })
+    }
+  }
+  const what = ids.length === 1 ? `“${state.items.get(ids[0])!.title}”` : many(ids.length)
+  record(`delete ${what}`, before, after)
+  if (state.focus !== null) { reveal(state.focus); itemEl(state.focus)?.focus({ preventScroll: true }) }
+  say(`Deleted ${what}`, undoable)
+}
+
+/* Naming an item where it stands. */
+
+export const startEdit = (id: number) => { focusItem(id); set({ editing: { id, fresh: false } }) }
+/** Null means Escape. A new item nobody named goes away again. */
+export function endEdit(title: string | null) {
+  const e = state.editing
+  if (!e) return
+  const name = title?.trim()
+  flushSync(() => set({ editing: null }))
+  if (e.fresh && !name) {
+    const last = state.past.at(-1)!
+    flushSync(() => { apply(last.before); set({ past: state.past.slice(0, -1) }) })
+  } else if (name && e.fresh) {
+    // Adding and naming it are one step to undo.
+    const last = state.past.at(-1)!
+    const item = { ...state.items.get(e.id)!, title: name }
+    flushSync(() => { apply(new Map([[e.id, item]])); set({ past: [...state.past.slice(0, -1), { ...last, label: `new item “${name}”`, after: new Map([[e.id, item]]) }] }) })
+  } else if (name) setField([e.id], 'title', name)
+  if (state.focus !== null) itemEl(state.focus)?.focus({ preventScroll: true })
+}
+
+/* Other plans. */
+
+let plans = 1
+export function openPlan(plan: Plan) {
+  const was = state
+  const open = (p: Partial<State>) => flushSync(() => set({ ...START, ...p, plan: ++plans, dialog: null }))
+  open({ ...plan, sorts: [] })
+  say(`Opened ${plan.name}, ${many(plan.items.size)}`, { label: 'Go back', run: () => open({ name: was.name, items: was.items, owners: was.owners, streams: was.streams, goal: was.goal, past: was.past, future: was.future, sorts: was.sorts }) })
 }
 
 function step(back: boolean) {
@@ -145,31 +308,29 @@ function step(back: boolean) {
   if (!change) return say(back ? 'Nothing to undo' : 'Nothing to redo')
   const rows = back ? change.before : change.after
   const places = capture()
-  const first = rows.has(state.focus!) ? state.focus! : [...rows.keys()][0]
+  const there = [...rows].filter(([, i]) => i).map(([id]) => id)
+  const first = rows.get(state.focus!) ? state.focus! : (there[0] ?? null)
   keepFocus(() => flushSync(() => {
     apply(rows)
     set({
-      focus: first,
-      ...drawn(first),
+      ...(first !== null && { focus: first }),
       past: back ? state.past.slice(0, -1) : [...state.past, change],
       future: back ? [...state.future, change] : state.future.slice(0, -1),
     })
   }))
   say(`${back ? 'Undid' : 'Redid'}: ${change.label}`, { label: back ? 'Redo' : 'Undo', run: back ? redo : undo })
   glide(places)
-  reveal(first)
-  flash(rows.keys())
+  if (first !== null) reveal(first)
+  flash(there)
 }
 export const undo = () => step(true)
 export const redo = () => step(false)
 const undoable = { label: 'Undo', run: undo }
 
-// By id, so renaming it can't lose it.
-const LAUNCH_ID = [...state.items.values()].find((i) => i.title === LAUNCH)!.id
-export const launch = (s = state) => s.items.get(LAUNCH_ID)!
-export const lateCount = (s = state) => [...s.items.values()].filter(isLate).length
+/** The item the plan works towards. A plan from a file has none, and then the last thing to finish stands in. */
+export const launch = (s = state): Item | undefined => s.items.get(s.goal ?? totals(s.items).lastId ?? -1)
 
-export const many = (n: number) => (n === 1 ? '1 item' : `${n} items`)
+export const many = (n: number) => (n === 1 ? '1 item' : `${n.toLocaleString('en-GB')} items`)
 /** What an action applies to: everything selected if this item is part of it, otherwise just this one. */
 export const targets = (id: number) => (state.selected.has(id) ? inOrder().filter((i) => state.selected.has(i.id)).map((i) => i.id) : [id])
 
@@ -187,33 +348,9 @@ export function setSpans(seeds: Map<number, Span>, from?: Snapshot) {
   const was = launch()
   if (!commit(`dates of ${what}`, moved, from)) return false
   const now = launch()
-  say([`Moved ${what}`, pushed && `pushed ${many(pushed)}`, now.start !== was.start && `launch is now ${shortDate(toDay(now.start!))}`].filter(Boolean).join(', '), undoable)
+  say([`Moved ${what}`, pushed && `pushed ${many(pushed)}`, was && now && now.start !== was.start && `${state.goal === null ? 'the plan now ends' : 'launch is now'} ${shortDate(toDay(now.start! + (state.goal === null ? now.len - 1 : 0)))}`].filter(Boolean).join(', '), undoable)
   return true
 }
-
-/** Draws whatever has come near the screen. Runs before paint, so nobody sees the empty boxes. */
-let placing = false
-export function warm() {
-  // Halfway through a switch the new view is still scrolled to the top, and drawing that part would be wasted.
-  if (placing) return
-  let near: Set<number> | null = null
-  const edges = new Map<Element | null, [number, number]>()
-  for (const el of document.querySelectorAll<HTMLElement>('[data-item]')) {
-    const id = Number(el.dataset.item)
-    if (state.near.has(id)) continue
-    const box = el.closest('[data-sy]')
-    let edge = edges.get(box)
-    if (!edge) {
-      const r = box!.getBoundingClientRect()
-      edges.set(box, (edge = [r.top - 300, r.bottom + 300]))
-    }
-    const r = el.getBoundingClientRect()
-    if (r.bottom > edge[0] && r.top < edge[1]) (near ??= new Set(state.near)).add(id)
-  }
-  if (near) set({ near })
-}
-
-const drawn = (id: number) => ({ near: state.near.has(id) ? state.near : new Set([...state.near, id]) })
 
 /* Getting around */
 
@@ -233,25 +370,29 @@ export function switchView(view: View) {
   const places = capture()
   const anchor = anchorIn(places)
   const keep = new Set([...state.held].filter((id) => id === state.focus || state.selected.has(id)))
+  const y = anchor === null ? 0 : places.get(anchor)!.y
+  Object.assign(arrival, { id: anchor, y })
   keepFocus(() => {
-    placing = true
-    try {
-      flushSync(() => set({ view, held: keep.size === state.held.size ? state.held : keep, near: new Set(anchor === null ? [] : [anchor]) }))
-      if (anchor !== null) reveal(anchor, places.get(anchor)!.y)
-    } finally {
-      placing = false
-    }
-    flushSync(warm)
+    flushSync(() => set({ view, held: keep.size === state.held.size ? state.held : keep }))
+    if (anchor !== null) reveal(anchor, y)
   })
-  travel(places, stage(), anchor)
+  travel(places, stage(), new Set([...(state.focus === null ? [] : [state.focus]), ...state.selected]))
+}
+
+export function toggleSidebar() {
+  if (!screen().wide) return set({ drawer: !state.drawer })
+  // Focus inside a sidebar that's leaving goes to the button that brings it back.
+  if (document.activeElement?.closest('.sidebar')) document.querySelector<HTMLElement>('.who .icon-button')?.focus()
+  prefer({ sidebar: !state.sidebar })
 }
 
 export function setFilter(filter: string) {
   set({ filter, held: new Set() })
 }
-export function arrange(patch: Partial<Pick<State, 'group' | 'sort' | 'collapsed'>>) {
+export function arrange(patch: Partial<Pick<State, 'group' | 'sorts' | 'collapsed'>>) {
   const places = capture()
   const anchor = anchorIn(places)
+  if (anchor !== null) placeNext(anchor, places.get(anchor)!.y)
   keepFocus(() => flushSync(() => set(patch)))
   if (anchor !== null) reveal(anchor, places.get(anchor)!.y)
   glide(places)
@@ -265,7 +406,7 @@ export function toggleFold(key: string) {
 
 /** `land` also moves keyboard focus there, for when the keyboard is what brought you. */
 export function focusItem(id: number, open = state.open, land = false) {
-  flushSync(() => set({ focus: id, open, ...drawn(id) }))
+  flushSync(() => set({ focus: id, open }))
   reveal(id)
   if (land) itemEl(id)?.focus({ preventScroll: true })
 }
@@ -276,7 +417,7 @@ export function goTo(id: number, open = false) {
   if (!shown().matches(item) && !state.held.has(id)) patch.held = new Set([...state.held, id])
   const k = foldKey(state, item[state.group])
   if (state.collapsed.has(k)) patch.collapsed = new Set([...state.collapsed].filter((c) => c !== k))
-  flushSync(() => set({ ...patch, focus: id, ...(open && { open: 'press' as const }), ...drawn(id) }))
+  flushSync(() => set({ ...patch, focus: id, ...(open && { open: 'press' as const }) }))
   reveal(id)
   flash([id])
 }
@@ -285,9 +426,8 @@ let rangeFrom: number | null = null
 export function toggleSelect(id: number, range = false) {
   const selected = new Set(state.selected)
   if (range && (rangeFrom ?? state.focus) !== null) {
-    const ids = inOrder().map((i) => i.id)
-    const [a, b] = [ids.indexOf(rangeFrom ?? state.focus!), ids.indexOf(id)].sort((x, y) => x - y)
-    for (const i of ids.slice(Math.max(a, 0), b + 1)) selected.add(i)
+    const [a, b] = [indexOf(rangeFrom ?? state.focus!) ?? 0, indexOf(id) ?? 0].sort((x, y) => x - y)
+    for (const i of inOrder().slice(a, b + 1)) selected.add(i.id)
   } else {
     if (!selected.delete(id)) selected.add(id)
     rangeFrom = id
@@ -303,9 +443,13 @@ export function extendTo(id: number) {
   itemEl(id)?.focus({ preventScroll: true })
 }
 
+export const sortBy = (by: SortBy) => arrange({ sorts: by === 'manual' ? [] : [{ by, desc: false }] })
+export const sortedBy = () => SORT_NAMES[state.sorts[0].by].toLowerCase()
+export const byHand = { label: 'Sort by hand', run: () => sortBy('manual') }
+
 /** Moves an item up or down inside its group. */
 export function reorder(id: number, by: number) {
-  if (state.sort !== 'manual') return say(`Items are sorted by ${state.sort}`, { label: 'Sort by hand', run: () => arrange({ sort: 'manual' }) })
+  if (state.sorts.length) return say(`Items are sorted by ${sortedBy()}`, byHand)
   const item = state.items.get(id)!
   const group = shown().groups.find((g) => g.key === item[state.group])!.items
   const at = group.indexOf(item)
@@ -339,12 +483,11 @@ export function press(e: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean
 }
 
 /** Keyboard focus arrived on an item, so that's your place now. */
-export const place = (id: number) => { if (state.focus !== id) set({ focus: id, ...drawn(id) }) }
+export const place = (id: number) => { if (state.focus !== id) set({ focus: id }) }
 
 /** The one item in the Tab order: your place if it's on this screen, otherwise the first item. */
 export function tabStop(s: State): number | null {
-  const ids = inOrder(s)
-  return s.focus !== null && ids.some((i) => i.id === s.focus) ? s.focus : (ids[0]?.id ?? null)
+  return s.focus !== null && indexOf(s.focus, s) !== undefined ? s.focus : (inOrder(s)[0]?.id ?? null)
 }
 
 export function closeItem() {
