@@ -87,6 +87,7 @@ aside.sidebar { height: 100%; border-right: 1px solid var(--line); }
 .fold > ul { min-height: 0; overflow: clip; overflow-clip-margin: 0.25rem; }
 .fold[data-closed] { grid-template-rows: 0fr; opacity: 0; visibility: hidden; } .fold[data-closed] > ul { overflow-clip-margin: 0; }
 .version { flex: none; display: flex; align-items: center; gap: 0.375rem; height: 2.25rem; margin: -0.5rem -0.5rem 0; padding: 0 1rem 0.25rem; font-size: 0.75rem; font-weight: 560; }
+.version:is(:focus-visible, [data-focus-visible]) { outline-offset: -0.1875rem; border-radius: 0.5rem; }
 .version img { width: 0.9375rem; height: 0.9375rem; margin-right: 0.1875rem; } .version .quiet { font-weight: 450; } .version .end { margin-left: auto; } .version:hover .end { color: var(--text); }
 .plan { display: flex; align-items: center; gap: 0.5rem; height: 2rem; padding: 0 0.5rem; border-radius: var(--round); text-align: left; }
 .plan:hover, .plan[aria-expanded='true'] { background: var(--press); }
