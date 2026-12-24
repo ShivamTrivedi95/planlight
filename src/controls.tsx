@@ -1,21 +1,20 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { type ReactNode } from 'react'
 import {
-  Button, Dialog, DialogTrigger, Header, Input, Label, ListBox, ListBoxItem, Menu, MenuItem, MenuSection, Popover, SearchField, Select, SelectValue, Switch, Text, ToggleButton, ToggleButtonGroup, Tooltip, TooltipTrigger,
+  Button, Dialog, DialogTrigger, Header, Label, ListBox, ListBoxItem, Menu, MenuItem, MenuSection, Popover, Select, SelectValue, Switch, Text, ToggleButton, ToggleButtonGroup, Tooltip, TooltipTrigger,
   UNSTABLE_Toast as Toast, UNSTABLE_ToastContent as ToastContent, UNSTABLE_ToastQueue as ToastQueue, UNSTABLE_ToastRegion as ToastRegion, type Key,
 } from 'react-aria-components'
 import { Avatar } from './bits.tsx'
-import { OWNERS, PRIORITIES, PRIORITY_NAMES, STATUSES, STATUS_NAMES, type Owner, type Priority, type Status } from './data.ts'
-import { Check, Close, Down, PriorityIcon, Search, StatusIcon, VIEW_ICONS } from './icons.tsx'
+import { NOBODY, PRIORITIES, PRIORITY_NAMES, STATUSES, STATUS_NAMES, type Priority, type Status } from './engine/items.ts'
+import { Check, Close, Down, PriorityIcon, StatusIcon, VIEW_ICONS } from './icons.tsx'
 import { itemEl } from './motion.ts'
-import { useScreen } from './screen.ts'
-import { many, onSay, set, setField, setFilter, shown, switchView, VIEWS, type Field, type State, type Toast as Message, type View } from './store.ts'
+import { many, onSay, set, setField, switchView, VIEWS, type Field, type State, type Toast as Message, type View } from './store.ts'
 
 /* Every control in the app is React Aria: focus, keyboard, touch, screen readers and right-to-left come from there. */
 
-export function IconButton({ label, keys, onPress, isDisabled, children }: { label: string; keys?: string; onPress?: () => void; isDisabled?: boolean; children: ReactNode }) {
+export function IconButton({ label, keys, onPress, isDisabled, expanded, children }: { label: string; keys?: string; onPress?: () => void; isDisabled?: boolean; expanded?: boolean; children: ReactNode }) {
   return (
     <TooltipTrigger delay={500} closeDelay={0}>
-      <Button className="icon-button" aria-label={label} onPress={onPress} isDisabled={isDisabled}>{children}</Button>
+      <Button className="icon-button" aria-label={label} aria-expanded={expanded} onPress={onPress} isDisabled={isDisabled}>{children}</Button>
       <Tooltip className="tooltip" offset={6}>{label}{keys && <kbd>{keys}</kbd>}</Tooltip>
     </TooltipTrigger>
   )
@@ -30,20 +29,6 @@ export function Views({ view }: { view: View }) {
         return <ToggleButton key={v} id={v}><I weight={v === view ? 'fill' : 'regular'} aria-hidden />{VIEW_NAMES[v]}</ToggleButton>
       })}
     </ToggleButtonGroup>
-  )
-}
-
-export function Filter({ s }: { s: State }) {
-  const { count, unknown } = shown(s)
-  const { layout } = useScreen()
-  const note = unknown.length ? `“${unknown[0]}” isn't a filter` : count === s.items.size ? `${count} items` : `${count} of ${s.items.size}`
-  return (
-    <SearchField className="filter" value={s.filter} onChange={setFilter} isInvalid={unknown.length > 0} aria-label="Filter items">
-      <Search aria-hidden />
-      <Input id="filter" placeholder={layout === 'phone' ? 'Filter, like owner:kofi' : 'Filter: diffuser, owner:kofi, is:late'} spellCheck={false} aria-describedby="filter-note" />
-      <small id="filter-note" role="status">{note}</small>
-      <Button className="clear" aria-label="Clear filter"><Close weight="bold" aria-hidden /></Button>
-    </SearchField>
   )
 }
 
@@ -78,10 +63,10 @@ export function Drop({ label, keys, icon, isOpen, onOpenChange, children }: { la
 
 /* The one menu behind every status, priority and owner. */
 
-const CHOICES: Record<Field, { title: string; list: readonly string[]; name: (k: string) => string; icon: (k: string) => ReactNode }> = {
-  status: { title: 'Status', list: STATUSES, name: (k) => STATUS_NAMES[k as Status], icon: (k) => <StatusIcon status={k as Status} /> },
-  priority: { title: 'Priority', list: PRIORITIES, name: (k) => PRIORITY_NAMES[k as Priority], icon: (k) => <PriorityIcon priority={k as Priority} /> },
-  owner: { title: 'Owner', list: OWNERS, name: (k) => k, icon: (k) => <Avatar owner={k as Owner} /> },
+const CHOICES: Record<Field, { title: string; list: (s: State) => readonly string[]; name: (k: string) => string; icon: (k: string) => ReactNode }> = {
+  status: { title: 'Status', list: () => STATUSES, name: (k) => STATUS_NAMES[k as Status], icon: (k) => <StatusIcon status={k as Status} /> },
+  priority: { title: 'Priority', list: () => PRIORITIES, name: (k) => PRIORITY_NAMES[k as Priority], icon: (k) => <PriorityIcon priority={k as Priority} /> },
+  owner: { title: 'Owner', list: (s) => s.owners, name: (k) => (k === NOBODY ? 'No owner' : k), icon: (k) => <Avatar owner={k} /> },
 }
 
 export function PickMenu({ s }: { s: State }) {
@@ -93,14 +78,22 @@ export function PickMenu({ s }: { s: State }) {
     set({ menu: null })
     setField(menu.ids, menu.field, k as never)
     // The change may have rebuilt the item in another group. Keyboard focus follows it there.
-    requestAnimationFrame(() => { if (document.activeElement === document.body && s.focus !== null) itemEl(s.focus)?.focus({ preventScroll: true }) })
+    // The menu lets go of focus a few frames later, so wait for that rather than guess.
+    let tries = 30
+    const follow = () => {
+      const on = document.activeElement
+      if (s.focus === null || (on && on !== document.body && !on.closest('.pop'))) return
+      if (on === document.body) itemEl(s.focus)?.focus({ preventScroll: true })
+      if (tries-- > 0) requestAnimationFrame(follow)
+    }
+    requestAnimationFrame(follow)
   }
   return (
     <Popover className="pop" triggerRef={{ current: menu.anchor }} isOpen onOpenChange={(o) => !o && set({ menu: null })} placement="bottom start" offset={4}>
       <Menu aria-label={c.title} autoFocus="first" selectionMode="single" selectedKeys={values.size === 1 ? values : []} onAction={pick}>
         <MenuSection>
           <Header>{menu.ids.length > 1 ? `${c.title} of ${many(menu.ids.length)}` : c.title}</Header>
-          {c.list.map((k) => <MenuItem key={k} id={k} textValue={c.name(k)}>{c.icon(k)}<Text slot="label">{c.name(k)}</Text>{values.size === 1 && values.has(k) && <Check weight="bold" aria-hidden />}</MenuItem>)}
+          {c.list(s).map((k) => <MenuItem key={k} id={k} textValue={c.name(k)}>{c.icon(k)}<Text slot="label">{c.name(k)}</Text>{values.size === 1 && values.has(k) && <Check weight="bold" aria-hidden />}</MenuItem>)}
         </MenuSection>
       </Menu>
     </Popover>
@@ -127,11 +120,4 @@ export function Messages() {
       )}
     </ToastRegion>
   )
-}
-
-export type Theme = 'system' | 'light' | 'dark'
-export function useTheme() {
-  const [theme, setTheme] = useState<Theme>('system')
-  useEffect(() => { document.documentElement.style.colorScheme = theme === 'system' ? '' : theme }, [theme])
-  return [theme, setTheme] as const
 }
