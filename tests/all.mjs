@@ -1,7 +1,7 @@
 // Every browser check, two at a time so they don't slow each other past their limits.
 // Uses your installed Chrome, and needs the built version: npm run build, then npm run preview -- --port 4322.
 import { spawn } from 'node:child_process'
-const todo = [['promises'], ['keyboard'], ['devices', 'touch'], ['devices', 'fold'], ['devices', 'sizes'], ['access', 'light'], ['access', 'dark']]
+const todo = [['promises'], ['keyboard'], ['list'], ['sidebar'], ['devices', 'touch'], ['devices', 'fold'], ['devices', 'sizes'], ['access', 'light'], ['access', 'dark']]
 let failed = 0
 const run = ([file, ...args]) => new Promise((done) => {
   let out = ''

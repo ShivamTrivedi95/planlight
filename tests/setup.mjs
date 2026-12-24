@@ -18,8 +18,9 @@ export async function start(options = {}, fold) {
     await browser.close()
     process.exit(failed ? 1 : 0)
   }
-  const axe = async (name) => {
-    const { violations } = await new AxeBuilder({ page }).analyze()
+  const axe = async (name, ...only) => {
+    const scan = new AxeBuilder({ page })
+    const { violations } = await only.reduce((s, x) => s.include(x), scan).analyze()
     check(`axe: ${name}`, !violations.length, violations.map((v) => `\n     ${v.id} ×${v.nodes.length}: ${v.nodes[0].target} ${v.nodes[0].failureSummary?.split('\n')[1]?.trim()}`).join(''))
   }
   const id = (title) => page.evaluate((t) => [...window.views.get().items.values()].find((i) => i.title === t).id, title)
@@ -32,4 +33,11 @@ export async function setFold(page, orientation) {
   const cdp = await page.context().newCDPSession(page)
   await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false, displayFeature: { orientation, offset: (orientation === 'vertical' ? width : height) / 2 - 10, maskLength: 20 } })
   return cdp
+}
+
+/** A small, untidy file in the open import window: a row without a name, a status nobody knows, a date that isn't one. */
+export async function chooseFile(page) {
+  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.getByRole('button', { name: 'Choose a file' }).click()])
+  await chooser.setFiles({ name: 'Office move.csv', mimeType: 'text/csv', buffer: Buffer.from('Task,Assignee,State,Start,Due,ID,Predecessors\nPack the desks,Ann Lee,Finished,04/01/2027,08/01/2027,1,\n,Bob,,,,2,\nBook the van,Raj Patel,Weird,soon,,3,1\nMove,Ann Lee,In progress,11/02/2027,12/02/2027,4,3\n') })
+  await page.waitForTimeout(300)
 }

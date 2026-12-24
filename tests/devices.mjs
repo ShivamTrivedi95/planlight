@@ -61,6 +61,7 @@ if (which === 'fold') {
 }
 if (which === 'sizes') {
   const { page, check, done, settle } = await start()
+  await settle(1000) // Let the page finish starting: a resize during that waits its turn.
   const bad = []
   const sizes = [[320, 568], [344, 882], [360, 740], [390, 844], [430, 932], [568, 320], [600, 960], [673, 841], [712, 1138], [768, 1024], [820, 1180], [844, 390], [1024, 768], [1180, 820], [1280, 720], [1366, 768], [1440, 900], [1920, 1080], [2560, 1440], [3440, 1440], [3840, 2160]]
   for (const [width, height] of sizes) {

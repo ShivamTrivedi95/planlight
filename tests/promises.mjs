@@ -29,16 +29,15 @@ check('rows are drawn after a big scroll', await page.evaluate(() => { const el 
 // 2. mid-flight pictures
 if (shots) {
   await page.locator('.list').evaluate((e) => (e.scrollTop = 0))
-  await page.evaluate((id) => { window.views.settings.slow = true; window.views.focusItem(id, false) }, flicker)
+  await page.evaluate((id) => { window.views.focusItem(id, false) }, flicker)
   for (const [k, n] of [['2', 'list-board'], ['3', 'board-gantt'], ['1', 'gantt-list']]) {
-    await page.keyboard.press(k); await page.waitForTimeout(330); await shot(n); await page.waitForTimeout(2300)
+    await page.keyboard.press(k); await page.evaluate(() => document.getAnimations().forEach((a) => a.updatePlaybackRate(1 / 6))); await page.waitForTimeout(330); await shot(n); await page.waitForTimeout(2300)
   }
-  await page.evaluate(() => (window.views.settings.slow = false))
 }
 
 // 3. the late supplier, dragged in the Gantt
 await page.keyboard.press('Escape')
-await page.locator('.fact.late').click()
+await page.locator('.sidebar .place.late').click()
 await page.keyboard.press('3'); await settle()
 await page.locator(`[data-item="${late}"] .label`).click(); await page.waitForTimeout(150)
 const b = await box(late, '.bar')
@@ -100,7 +99,7 @@ check('one undo for all three', (await st('(s) => JSON.stringify([...s.items.val
 await page.keyboard.press('Escape')
 await page.locator('.choose button').nth(1).click(); await page.getByRole('option', { name: 'Due date' }).click(); await settle()
 await drag(flicker, 'doing')
-check('sorted drop explains itself', /sorted by date/.test(await page.locator('.toast').innerText()))
+check('sorted drop explains itself', /sorted by due date/.test(await page.locator('.toast').innerText()))
 await page.keyboard.press('z')
 
 check('nothing left flying', (await page.locator('.travel, [data-flying]').count()) === 0)
