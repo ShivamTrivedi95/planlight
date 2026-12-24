@@ -1,0 +1,9 @@
+node_modules
+dist
+.shots
+trace.json
+*.log
+*.local
+.DS_Store
+.idea
+.vscode
