@@ -1,8 +1,10 @@
+import { placeRow } from './rows.ts'
+
 /*
-  Everything that moves. Two cases:
+  Movement only where it answers a question.
+  - travel: the view changed. The item you're on, and any you selected, move to their new place. Everything else simply appears.
   - glide: something changed inside a view, so items slide from their old place to their new one.
-  - travel: the view changed. A stand-in for each item morphs from its old shape (say a row) into its new one (a bar),
-    while the new view fades in underneath. Starting again halfway picks up from wherever the stand-ins are.
+  Both are short and never bounce, and starting again halfway picks up from where things are.
 
   Markup contract: [data-item=id] around each item, [data-shape] on the part that is "the thing", [data-title] on its name,
   [data-name] as the fallback when the shape is out of sight. Scrollers carry data-sy / data-sx, with the size of
@@ -13,11 +15,10 @@ type Look = { x: number; y: number; w: number; h: number; bg: string; border: st
 export type Snapshot = Map<number, Look>
 type Flight = { layer: HTMLElement; parts: Map<number, { box: HTMLElement; label: HTMLElement }>; hidden: HTMLElement[]; done: () => void }
 
-export const settings = { travel: true, slow: false }
-const MOST = 40
-const EASE = 'cubic-bezier(0.3, 0.9, 0.25, 1)'
+export const settings = { travel: true }
+const MOST = 12
+const EASE = 'cubic-bezier(0.2, 0, 0, 1)'
 const reduced = () => matchMedia('(prefers-reduced-motion: reduce)').matches
-const pace = (ms: number) => (settings.slow ? ms * 6 : ms)
 
 let flight: Flight | null = null
 export const lastTravel = { items: 0, ms: 0 }
@@ -54,7 +55,7 @@ function shapeOf(el: HTMLElement): HTMLElement | null {
 function look(el: HTMLElement, titleEl: HTMLElement | null): Look {
   const r = el.getBoundingClientRect()
   const s = getComputedStyle(el)
-  const t = titleEl?.getBoundingClientRect() ?? null
+  const t = titleEl && getComputedStyle(titleEl).visibility !== 'hidden' ? titleEl.getBoundingClientRect() : null
   return {
     x: r.left, y: r.top, w: r.width, h: r.height, bg: s.backgroundColor, border: s.borderTopColor, radius: s.borderTopLeftRadius,
     title: t, color: titleEl ? getComputedStyle(titleEl).color : s.color, text: titleEl?.textContent ?? '',
@@ -84,30 +85,29 @@ export function stopTravel() {
   for (const el of f.hidden) el.removeAttribute('data-flying')
 }
 
-export function travel(from: Snapshot, stage: HTMLElement, anchor: number | null) {
+export function travel(from: Snapshot, stage: HTMLElement, who: ReadonlySet<number>) {
   const began = performance.now()
   lastTravel.items = 0
   stopTravel()
   if (!settings.travel) return
-  const view = stage.firstElementChild as HTMLElement
+  const view = stage.firstElementChild as HTMLElement | null
+  if (!view) return
   if (reduced()) {
     view.animate({ opacity: [0, 1] }, 120)
     return
   }
   const area = stage.getBoundingClientRect()
-  const middle = (anchor !== null && from.get(anchor)?.y) || area.top + area.height / 2
   const shared: { id: number; a: Look; b: Look; shape: HTMLElement }[] = []
-  for (const el of document.querySelectorAll<HTMLElement>('[data-item]')) {
-    const id = Number(el.dataset.item)
+  for (const id of who) {
+    const el = itemEl(id)
     const a = from.get(id)
-    const shape = a && shapeOf(el)
+    const shape = el && a && shapeOf(el)
     if (a && shape) shared.push({ id, a, shape, b: look(shape, shape.querySelector<HTMLElement>('[data-title]')) })
   }
-  shared.sort((p, q) => Math.abs(p.a.y - middle) - Math.abs(q.a.y - middle))
   shared.length = Math.min(shared.length, MOST)
 
-  const timing: KeyframeAnimationOptions = { duration: pace(280), easing: EASE, fill: 'both' }
-  view.animate({ opacity: [0, 1] }, { duration: pace(200), easing: 'ease-out' })
+  const timing: KeyframeAnimationOptions = { duration: 220, easing: EASE, fill: 'both' }
+  view.animate({ opacity: [0, 1] }, { duration: 140, easing: 'linear' })
   if (!shared.length) return
 
   const layer = document.createElement('div')
@@ -121,7 +121,6 @@ export function travel(from: Snapshot, stage: HTMLElement, anchor: number | null
     const label = document.createElement('span')
     box.append(label)
     label.textContent = b.text || a.text
-    if (id === anchor) { box.style.zIndex = '1'; box.className = 'lit' }
     const at = (l: Look) => ({
       transform: `translate(${l.x - area.left}px, ${l.y - area.top}px)`, width: `${l.w}px`, height: `${l.h}px`,
       backgroundColor: l.bg, borderColor: l.border, borderRadius: l.radius,
@@ -145,9 +144,9 @@ export function travel(from: Snapshot, stage: HTMLElement, anchor: number | null
     flight = null
     for (const el of mine.hidden) {
       el.removeAttribute('data-flying')
-      el.animate({ opacity: [0, 1] }, { duration: pace(90) })
+      el.animate({ opacity: [0, 1] }, { duration: 90 })
     }
-    layer.animate({ opacity: [1, 0] }, { duration: pace(90), fill: 'forwards' }).onfinish = () => layer.remove()
+    layer.animate({ opacity: [1, 0] }, { duration: 90, fill: 'forwards' }).onfinish = () => layer.remove()
   }
   lastTravel.items = shared.length
   lastTravel.ms = performance.now() - began
@@ -165,34 +164,27 @@ export function glide(from: Snapshot) {
     const dx = a.x - r.left
     const dy = a.y - r.top
     if (Math.abs(dx) < 1 && Math.abs(dy) < 1) continue
-    shape.animate([{ transform: `translate(${dx}px, ${dy}px)`, zIndex: 2 }, { transform: 'none', zIndex: 2 }], { duration: pace(240), easing: EASE })
+    shape.animate([{ transform: `translate(${dx}px, ${dy}px)`, zIndex: 2 }, { transform: 'none', zIndex: 2 }], { duration: 180, easing: EASE })
   }
 }
 
-/** Scrolls an item into sight, moving as little as possible. With `y`, tries to put it at that height on screen. */
+/** Brings an item into sight, moving as little as possible. With `y`, tries to put it at that height on screen. */
 export function reveal(id: number, y?: number) {
+  placeRow(id, y)
   const el = itemEl(id)
-  if (!el) return false
+  if (!el) return
   const b = bounds(el)
-  const r = el.getBoundingClientRect()
-  const top = b.top + 8
-  const bottom = b.bottom - 12
-  if (b.sy) {
-    const want = Math.max(top, Math.min(y ?? r.top, bottom - r.height))
-    b.sy.scrollTop += r.top - want
-  }
   const shape = el.matches('[data-shape]') ? el : el.querySelector<HTMLElement>('[data-shape]')
-  if (b.sx && shape) {
-    const s = shape.getBoundingClientRect()
-    if (s.left < b.left + 8 || Math.min(s.right, s.left + 160) > b.right - 8) b.sx.scrollLeft += s.left - (b.left + (b.right - b.left) * 0.2)
-  }
-  return true
+  if (!b.sx || !shape) return
+  const s = shape.getBoundingClientRect()
+  if (s.left < b.left + 8 || Math.min(s.right, s.left + 160) > b.right - 8) b.sx.scrollLeft += s.left - (b.left + (b.right - b.left) * 0.2)
 }
 
+/** A short outline on what just changed, so an undo never happens behind your back. */
 export function flash(ids: Iterable<number>) {
   for (const id of ids) {
     const el = itemEl(id)
     const shape = el && shapeOf(el)
-    shape?.animate({ boxShadow: ['0 0 0 2px var(--accent)', '0 0 0 2px transparent'] }, { duration: 900, easing: 'ease-in' })
+    shape?.animate({ outline: ['2px solid var(--accent)', '2px solid transparent'], outlineOffset: ['-2px', '-2px'] }, { duration: 700, easing: 'ease-in' })
   }
 }

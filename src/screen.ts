@@ -9,7 +9,8 @@ import { useSyncExternalStore } from 'react'
 */
 
 export type Layout = 'phone' | 'tablet' | 'desktop'
-export type Screen = { layout: Layout; fold: 'book' | 'table' | null; touch: boolean; scale: number }
+/** `wide` is a desktop with room for the sidebar beside a full table. */
+export type Screen = { layout: Layout; wide: boolean; fold: 'book' | 'table' | null; touch: boolean; scale: number }
 
 type Segments = { viewport?: { segments?: readonly DOMRect[] | null } }
 
@@ -21,7 +22,7 @@ function read(): Screen {
   const rem = parseFloat(getComputedStyle(root).fontSize)
   const width = ((book && (first?.width ?? innerWidth / 2)) || innerWidth) / (rem / 16)
   const layout = width < 600 ? 'phone' : width < 1200 ? 'tablet' : 'desktop'
-  return { layout, fold: book ? 'book' : table ? 'table' : null, touch: matchMedia('(pointer: coarse)').matches, scale: rem / 16 }
+  return { layout, wide: width >= 1360, fold: book ? 'book' : table ? 'table' : null, touch: matchMedia('(pointer: coarse)').matches, scale: rem / 16 }
 }
 
 let current: Screen
@@ -62,9 +63,9 @@ export function gridSizes({ layout, touch, scale }: Screen) {
   const px = (n: number) => Math.round(n * scale)
   return {
     head: px(52),
-    group: px(44),
+    group: px(40),
     // On a phone the name sits above its bar, so the whole width is left for time.
-    row: px(layout === 'phone' ? 58 : touch ? 46 : 38),
+    row: px(layout === 'phone' ? 58 : touch ? 46 : 36),
     names: layout === 'phone' ? 0 : px(layout === 'tablet' ? 210 : 290),
   }
 }
