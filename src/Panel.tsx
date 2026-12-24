@@ -1,32 +1,34 @@
 import { parseDate, type CalendarDate } from '@internationalized/date'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Button, Calendar, CalendarCell, CalendarGrid, CalendarGridBody, CalendarGridHeader, CalendarHeaderCell, DateInput, DatePicker, DateSegment, Dialog, Group, Heading, I18nProvider, Input, Label, NumberField, Popover, TextArea, TextField,
 } from 'react-aria-components'
-import { Avatar, Pick } from './bits.tsx'
-import { PRIORITY_NAMES, STATUS_NAMES, type Item } from './data.ts'
-import { fromIso, isoDate, range, shortDate, toDay, TODAY_WORK, toWork } from './dates.ts'
-import { Close, Dates, Left, Minus, Plus, Right, StatusIcon } from './icons.tsx'
-import { isLate } from './query.ts'
-import { followers } from './schedule.ts'
-import { closeItem, goTo, launch, setField, setSpans, type State } from './store.ts'
+import { Avatar, Due, Pick, TabContext } from './bits.tsx'
+import type { Item } from './engine/items.ts'
+import { fromIso, isoDate, range, shortDate, toDay, TODAY_WORK, toWork } from './engine/dates.ts'
+import { Close, Dates, Delete, Left, Minus, Plus, Right, StatusIcon } from './icons.tsx'
+import { isLate } from './engine/query.ts'
+import { followers } from './engine/schedule.ts'
+import { closeItem, goTo, launch, removeItems, setField, setSpans, type State } from './store.ts'
 
 export function Panel({ s }: { s: State }) {
   const item = s.items.get(s.focus!)!
   const box = useRef<HTMLDivElement>(null)
+  const next = useMemo(() => followers(s.items), [s.items])
   // Enter opens the item to work in it, so keyboard focus goes in. A click leaves it where it was.
-  useEffect(() => { if (s.open === 'key') box.current?.querySelector<HTMLElement>('[data-pick]')?.focus() }, [s.open])
+  useEffect(() => { if (s.open === 'key') { const name = box.current?.querySelector('textarea'); if (item.title === 'New item') { name?.focus(); name?.select() } else box.current?.querySelector<HTMLElement>('[data-pick]')?.focus() } }, [s.open])
   return (
-    <div className="panel" ref={box}>
+    <TabContext value><div className="panel" ref={box}>
       <header>
         <span>{item.stream} · LA-{item.id}</span>
-        <Button className="icon-button" aria-label="Close item" onPress={closeItem}><Close weight="bold" aria-hidden /></Button>
+        <span><Button className="icon-button" aria-label="Delete item" onPress={() => removeItems([item.id])}><Delete weight="bold" aria-hidden /></Button>
+        <Button className="icon-button" aria-label="Close item" onPress={closeItem}><Close weight="bold" aria-hidden /></Button></span>
       </header>
       <Title key={item.id + item.title} item={item} />
       <dl>
-        <dt>Status</dt><dd><Pick field="status" item={item} tab>{STATUS_NAMES[item.status]}</Pick></dd>
-        <dt>Owner</dt><dd><Pick field="owner" item={item} tab>{item.owner}</Pick></dd>
-        <dt>Priority</dt><dd><Pick field="priority" item={item} tab>{PRIORITY_NAMES[item.priority]}</Pick></dd>
+        <dt>Status</dt><dd><Pick field="status" item={item} named /></dd>
+        <dt>Owner</dt><dd><Pick field="owner" item={item} named /></dd>
+        <dt>Priority</dt><dd><Pick field="priority" item={item} named /></dd>
         <dt>Starts</dt><dd>{item.start === null
           ? <Button className="soft" onPress={() => setSpans(new Map([[item.id, { start: TODAY_WORK, len: item.len }]]))}><Plus weight="bold" aria-hidden />Add dates</Button>
           : <Starts key={item.start} item={item} start={item.start} />}</dd>
@@ -36,10 +38,11 @@ export function Panel({ s }: { s: State }) {
           </NumberField>
           <span className="quiet">working {item.len === 1 ? 'day' : 'days'}</span>
         </dd></>}
+        {item.start !== null && <><dt>Due</dt><dd><Due item={item} /></dd></>}
       </dl>
       <Links s={s} title="Waits for" ids={item.deps} />
-      <Links s={s} title="Holds up" ids={followers(s.items).get(item.id) ?? []} />
-    </div>
+      <Links s={s} title="Holds up" ids={next.get(item.id) ?? []} />
+    </div></TabContext>
   )
 }
 
@@ -90,7 +93,7 @@ function Links({ s, title, ids }: { s: State; title: string; ids: number[] }) {
     <section>
       <h2>{title} <span className="count">{ids.length}</span></h2>
       <ul>
-        {ids.map((id) => {
+        {ids.slice(0, 50).map((id) => {
           const i = s.items.get(id)!
           return <li key={id}><Button className="link" onPress={() => goTo(id)}><StatusIcon status={i.status} named /><span>{i.title}</span>{i.start !== null && <small className={isLate(i) ? 'late' : ''}>{shortDate(toDay(i.start + i.len - 1))}</small>}</Button></li>
         })}
@@ -106,10 +109,10 @@ export function Overview({ s }: { s: State }) {
   return (
     <div className="panel">
       <header><span>Overview</span></header>
-      <h2 className="big">{end.start === null ? 'No launch date' : `Launch on ${shortDate(toDay(end.start))}`}</h2>
+      <h2 className="big">{!end || end.start === null ? 'No end date yet' : s.goal === null ? `Ends ${shortDate(toDay(end.start + end.len - 1))}` : `Launch on ${shortDate(toDay(end.start))}`}</h2>
       <section>
         <h3>Late <span className="count">{late.length}</span></h3>
-        <ul>{late.map((i) => <li key={i.id}><Button className="link" onPress={() => goTo(i.id, true)}><Avatar owner={i.owner} /><span>{i.title}</span><small className="late">{range(i.start! + i.len - 1, 1)}</small></Button></li>)}</ul>
+        <ul>{late.slice(0, 50).map((i) => <li key={i.id}><Button className="link" onPress={() => goTo(i.id, true)}><Avatar owner={i.owner} /><span>{i.title}</span><small className="late">{range(i.start! + i.len - 1, 1)}</small></Button></li>)}</ul>
       </section>
     </div>
   )

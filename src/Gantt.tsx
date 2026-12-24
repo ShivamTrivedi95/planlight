@@ -1,13 +1,15 @@
 import { memo, useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from 'react'
 import { marks, type Marks } from './bits.tsx'
-import { STATUS_NAMES, type Item } from './data.ts'
-import { dayNumber, monthName, range, shortDate, toDay, TODAY, toWork, toWorkBack } from './dates.ts'
+import { STATUS_NAMES, type Item } from './engine/items.ts'
+import { dayNumber, monthName, range, shortDate, toDay, TODAY, toWork, toWorkBack } from './engine/dates.ts'
 import { startDrag, wasDrag } from './drag.ts'
 import { Button, ToggleButton, Toolbar } from 'react-aria-components'
 import { Chain, Flag, Minus, Plus, StatusIcon, Today } from './icons.tsx'
-import { FoldButton, Shell } from './List.tsx'
-import { isLate } from './query.ts'
-import { followers, reschedule, slack, type Span } from './schedule.ts'
+import { ganttTools } from './later.tsx'
+import { FoldButton } from './List.tsx'
+import { isLate } from './engine/query.ts'
+import { followers, reschedule, slack, type Span } from './engine/schedule.ts'
+import { useRows, type Line } from './rows.ts'
 import { gridSizes, screen, useScreen } from './screen.ts'
 import { foldKey, get, goTo, launch as launchOf, place, press, set, setSpans, shown, tabStop, targets, type State } from './store.ts'
 
@@ -16,19 +18,18 @@ type Drag = { id: number; mode: Mode; seeds: Map<number, Span>; moved: Map<numbe
 
 /** The first day drawn. Fixed, so nothing shifts sideways while you work. */
 let origin = 0
+let originOf = 0
 /** Where the Gantt was scrolled to, so coming back returns to the same dates. */
 let lastDay: number | null = null
-/** For the keyboard shortcuts in App. */
-export const ganttTools = { zoom: (_by: number) => {}, today: () => {} }
 
 const calendar = (s: Span) => ({ from: toDay(s.start), to: toDay(s.start + s.len - 1) + 1 })
 
-const Bar = memo(function Bar(p: { item: Item; start: number; len: number; zoom: number; critical: boolean; about: string; grab: (e: PointerEvent, id: number, mode: Mode) => void } & Marks) {
+const Bar = memo(function Bar(p: { item: Item; start: number; len: number; zoom: number; critical: boolean; link: string; about: string; grab: (e: PointerEvent, id: number, mode: Mode) => void } & Marks) {
   const { item, zoom } = p
   const { from, to } = calendar(p)
   const w = (to - from) * zoom
   const inside = !item.milestone && w > item.title.length * 7.3 * screen().scale + 22 * screen().scale
-  const cls = `bar ${item.status}` + marks(p) + (item.milestone ? ' milestone' : '') + (inside ? '' : ' outside') + (p.critical ? ' critical' : '') + (isLate({ ...item, start: p.start, len: p.len }) ? ' overdue' : '')
+  const cls = `bar ${item.status}` + marks(p) + (item.milestone ? ' milestone' : '') + (inside ? '' : ' outside') + (p.critical ? ' critical' : '') + p.link + (isLate({ ...item, start: p.start, len: p.len }) ? ' overdue' : '')
   return (
     <div className={cls} data-shape="" style={{ left: `calc(var(--names) + ${(from - origin) * zoom}px)`, width: item.milestone ? 20 * screen().scale : Math.max(w - 2, 5) }} role="gridcell" aria-label={`${item.title}: ${p.about}`}
       onPointerDown={(e) => p.grab(e, item.id, 'move')} onClick={(e) => { e.stopPropagation(); if (!wasDrag()) press(e, item.id) }}>
@@ -38,6 +39,29 @@ const Bar = memo(function Bar(p: { item: Item; start: number; len: number; zoom:
     </div>
   )
 })
+
+/**
+ * The way from the end of one bar to the start of the next, in straight lines with soft corners.
+ * It drops right after the first bar and runs in along the second one's own row, so many links share one trunk
+ * and never cross a name. When the second bar starts too early for that, it goes round in the gap above its row.
+ */
+function route(x1: number, y1: number, x2: number, y2: number, row: number) {
+  const out = 9
+  const points: [number, number][] = x2 - x1 >= out + 9
+    ? [[x1, y1], [x1 + out, y1], [x1 + out, y2], [x2, y2]]
+    : [[x1, y1], [x1 + out, y1], [x1 + out, y2 - (Math.sign(y2 - y1) * row) / 2], [x2 - out - 4, y2 - (Math.sign(y2 - y1) * row) / 2], [x2 - out - 4, y2], [x2, y2]]
+  let d = `M${x1} ${y1}`
+  for (let i = 1; i < points.length - 1; i++) {
+    const [[ax, ay], [bx, by], [cx, cy]] = [points[i - 1], points[i], points[i + 1]]
+    const [before, after] = [Math.hypot(bx - ax, by - ay), Math.hypot(cx - bx, cy - by)]
+    const r = Math.min(5, before / 2, after / 2)
+    if (!r) continue
+    d += `L${bx - ((bx - ax) / before) * r} ${by - ((by - ay) / before) * r}Q${bx} ${by} ${bx + ((cx - bx) / after) * r} ${by + ((cy - by) / after) * r}`
+  }
+  return `${d}L${x2 - 5} ${y2}L${x2} ${y2}`
+}
+/** The arrowhead at the end of a route. They always arrive from the left. */
+const head = (d: string) => { const [x, y] = d.slice(d.lastIndexOf('L') + 1).split(' ').map(Number); return `M${x} ${y}l-7 -4v8z` }
 
 export function Gantt({ s }: { s: State }) {
   const { groups, matches } = shown(s)
@@ -54,7 +78,8 @@ export function Gantt({ s }: { s: State }) {
     let min = Infinity
     let max = -Infinity
     for (const i of s.items.values()) if (i.start !== null) { min = Math.min(min, i.start); max = Math.max(max, i.start + i.len) }
-    if (!origin) origin = toDay(Math.floor(min / 5) * 5) - 28
+    if (min === Infinity) [min, max] = [toWork(TODAY), toWork(TODAY) + 20]
+    if (originOf !== s.plan || toDay(min) < origin) { origin = toDay(Math.floor(min / 5) * 5) - 28; if (originOf !== s.plan) lastDay = null; originOf = s.plan }
     return toDay(max) + 90
   }, [s.items])
   const width = (last - origin) * zoom
@@ -62,17 +87,13 @@ export function Gantt({ s }: { s: State }) {
   const calm = useMemo(() => (s.critical ? slack(s.items) : null), [s.critical, s.items])
   const isCritical = (i: Item) => calm?.get(i.id) === 0 && i.status !== 'done'
 
-  // Where each row is, for the lines between bars.
-  const rows = useMemo(() => {
-    const y = new Map<number, number>()
-    let at = HEAD
-    for (const g of groups) {
-      if (!g.items.length) continue
-      at += GROUP
-      if (!s.collapsed.has(foldKey(s, g.key))) for (const i of g.items) { y.set(i.id, at + ROW / 2); at += ROW }
-    }
-    return { y, height: at }
-  }, [groups, s.collapsed, s.group, HEAD, GROUP, ROW])
+  const lines = useMemo(() => groups.filter((g) => g.items.length).flatMap((g): Line[] => [
+    { key: g.key, id: null, size: GROUP },
+    ...(s.collapsed.has(foldKey(s, g.key)) ? [] : g.items.map((i) => ({ key: `i${i.id}`, id: i.id, size: ROW }))),
+  ]), [groups, s.collapsed, s.group, GROUP, ROW])
+  const rows = useRows(pane, lines, { head: HEAD, pin: tab })
+  // On a phone the bar sits under its name, so its middle isn't the row's.
+  const middle = (id: number) => { const i = rows.at.get(id); return i === undefined ? undefined : rows.tops[i] - HEAD + (view.layout === 'phone' ? 39 * view.scale : ROW / 2) }
 
   const span = (i: Item): Span | null => drag?.moved.get(i.id) ?? (i.start === null ? null : { start: i.start, len: i.len })
 
@@ -139,25 +160,20 @@ export function Gantt({ s }: { s: State }) {
     })
   }).current
 
-  const lines = useMemo(() => {
-    const out: { key: string; d: string; kind: string }[] = []
+  const links = useMemo(() => {
+    const out: { key: string; d: string; from: [number, number]; kind: string }[] = []
     const edge = (a: Item, b: Item, kind: string) => {
-      const [sa, sb, ya, yb] = [span(a), span(b), rows.y.get(a.id), rows.y.get(b.id)]
+      const [sa, sb, ya, yb] = [span(a), span(b), middle(a.id), middle(b.id)]
       if (!sa || !sb || ya === undefined || yb === undefined) return
-      const x1 = (calendar(sa).to - origin) * zoom - 2
-      const x2 = (calendar(sb).from - origin) * zoom
-      const down = yb > ya ? 1 : -1
-      const broken = sb.start < sa.start + sa.len
-      const d = x2 - x1 > 14
-        ? `M${x1} ${ya}H${x2 - 11}q4 0 4 ${4 * down}V${yb - 4 * down}q0 ${4 * down} 4 ${4 * down}H${x2 - 1}`
-        : `M${x1} ${ya}h5q4 0 4 ${4 * down}V${yb - 17 * down}q0 ${4 * down} -4 ${4 * down}H${x2 - 8}q-4 0 -4 ${4 * down}V${yb - 4 * down}q0 ${4 * down} 4 ${4 * down}H${x2 - 1}`
-      out.push({ key: `${a.id}-${b.id}`, d, kind: broken && b.status !== 'done' ? 'broken' : kind })
+      const flag = (i: Item, sp: Span) => (i.milestone ? (calendar(sp).from - origin) * zoom + 18 * view.scale : (calendar(sp).to - origin) * zoom - 2)
+      const broken = sb.start < sa.start + sa.len && b.status !== 'done'
+      out.push({ key: `${a.id}-${b.id}`, from: [flag(a, sa), ya], d: route(flag(a, sa), ya, (calendar(sb).from - origin) * zoom - 2, yb, ROW), kind: broken ? 'broken' : kind })
     }
     const seen = drag?.id ?? s.focus
     if (seen !== null) {
       const me = s.items.get(seen)!
-      for (const d of me.deps) edge(s.items.get(d)!, me, 'near')
-      for (const f of waiting.get(seen) ?? []) edge(me, s.items.get(f)!, 'near')
+      for (const d of me.deps) edge(s.items.get(d)!, me, 'before')
+      for (const f of waiting.get(seen) ?? []) edge(me, s.items.get(f)!, 'after')
     }
     if (calm)
       for (const b of s.items.values()) {
@@ -168,7 +184,9 @@ export function Gantt({ s }: { s: State }) {
         }
       }
     return out
-  }, [s.items, s.focus, drag, rows, zoom, calm])
+  }, [s.items, s.focus, drag, lines, zoom, calm])
+  const now = drag?.id ?? s.focus
+  const linked = (i: Item) => (now === null || now === i.id ? '' : i.deps.includes(now) ? ' after' : s.items.get(now)!.deps.includes(i.id) ? ' before' : '')
 
   /** Goes to the first unfinished item in the chain, so there is something to follow. */
   const showChain = () => {
@@ -190,52 +208,53 @@ export function Gantt({ s }: { s: State }) {
 
   const undated = groups.reduce((n, g) => n + g.items.filter((i) => i.start === null).length, 0)
   const launch = launchOf(s)
-  const launchTo = drag?.moved.get(launch.id)
+  const launchTo = launch && drag?.moved.get(launch.id)
   const dragged = drag && (drag.seeds.get(drag.id) ?? null)
   const pushed = drag ? [...drag.moved.keys()].filter((id) => !drag.seeds.has(id)).length : 0
 
   return (
     <div className="gantt-wrap">
-      <div className="gantt" ref={pane} data-sy={HEAD + GROUP} data-sx={names} role="grid" aria-label="Gantt chart" aria-multiselectable="true"
+      <div className="gantt" ref={pane} data-sy={HEAD + GROUP} data-sx={names} role="grid" aria-label="Gantt chart" aria-multiselectable="true" aria-rowcount={lines.length}
         style={{ '--day': `${zoom}px`, '--head': `${HEAD}px`, '--group': `${GROUP}px`, '--row': `${ROW}px`, '--names': `${names}px` } as React.CSSProperties}>
         <div className={drag ? 'canvas moving' : 'canvas'} style={{ width: `calc(var(--names) + ${width}px)`, minHeight: '100%' }}>
           <Scale last={last} zoom={zoom} undated={undated} />
-          <div className="days" aria-hidden="true">
-            <i className="today" style={{ left: (TODAY - origin + 0.5) * zoom }} />
+          <div className="rows" role="presentation" style={{ height: rows.height }}>
+            <div className="days" aria-hidden="true"><i className="today" style={{ left: (TODAY - origin + 0.5) * zoom }} /></div>
+            <svg className="links" width={width} height={rows.height} aria-hidden="true">
+              {links.map((l) => <g key={l.key} className={l.kind}><path d={l.d} /><circle cx={l.from[0]} cy={l.from[1]} r="2.5" /><path className="tip-end" d={head(l.d)} /></g>)}
+            </svg>
+            {rows.drawn.map((v) => {
+              const line = lines[v.index]
+              const top = rows.tops[v.index] - HEAD
+              if (line.id === null) {
+                const g = groups.find((g) => g.key === line.key)!
+                const stuck = rows.heading === v.index
+                return <div key={line.key} role="row" aria-rowindex={v.index + 1} className={stuck ? 'group stuck' : 'group'} style={{ top: stuck ? HEAD : top }}><div role="gridcell" className="name"><h2><FoldButton s={s} g={g} /></h2></div><Extent items={g.items} zoom={zoom} /></div>
+              }
+              const i = s.items.get(line.id)!
+              const at = span(i)
+              const m = { selected: s.selected.has(i.id), focused: s.focus === i.id, tab: tab === i.id, dim: !matches(i) || (!!calm && !isCritical(i)) }
+              const was = drag?.moved.has(i.id) && i.start !== null ? calendar({ start: i.start, len: i.len }) : null
+              return (
+                <div key={line.key} role="row" aria-rowindex={v.index + 1} aria-selected={m.selected} aria-current={m.focused || undefined} tabIndex={m.tab ? 0 : -1} className={'lane' + marks(m)} data-item={i.id} style={{ top }}
+                  onFocus={() => place(i.id)} onContextMenu={(e) => wasDrag() && e.preventDefault()} onClick={(e) => !wasDrag() && press(e, i.id)}>
+                  <div role="rowheader" className="label" data-name=""><StatusIcon status={i.status} /><span className="title">{i.title}</span></div>
+                  {!at && <span role="gridcell" className="undated">No dates yet</span>}
+                  {was && <i className="was" style={{ left: `calc(var(--names) + ${(was.from - origin) * zoom}px)`, width: i.milestone ? 20 * view.scale : (was.to - was.from) * zoom - 2 }} />}
+                  {at && <Bar item={i} start={at.start} len={at.len} zoom={zoom} critical={isCritical(i)} link={linked(i)} about={about(i, at)} grab={grab} {...m} />}
+                </div>
+              )
+            })}
           </div>
-          <svg className="lines" width={width} height={rows.height} aria-hidden="true">
-            <defs><marker id="tip" viewBox="0 0 6 6" refX="5" refY="3" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 6 3 0 6z" fill="context-stroke" /></marker></defs>
-            {lines.map((l) => <path key={l.key} d={l.d} className={l.kind} markerEnd="url(#tip)" />)}
-          </svg>
-          {groups.map((g) => g.items.length > 0 && (
-            <div key={g.key} role="rowgroup" aria-label={g.label}>
-              <div role="row" className="group"><div role="gridcell" className="name"><h2><FoldButton s={s} g={g} /></h2></div><Extent items={g.items} zoom={zoom} /></div>
-              {!s.collapsed.has(foldKey(s, g.key)) && g.items.map((i) => {
-                if (!s.near.has(i.id)) return <Shell key={i.id} item={i} className="lane" tab={tab === i.id} />
-                const at = span(i)
-                const m = { selected: s.selected.has(i.id), focused: s.focus === i.id, tab: tab === i.id, dim: !matches(i) || (!!calm && !isCritical(i)), near: true }
-                const was = drag?.moved.has(i.id) && i.start !== null ? calendar({ start: i.start, len: i.len }) : null
-                return (
-                  <div key={i.id} role="row" aria-selected={m.selected} tabIndex={m.tab ? 0 : -1} className={'lane' + marks(m)} data-item={i.id}
-                    onFocus={() => place(i.id)} onContextMenu={(e) => wasDrag() && e.preventDefault()} onClick={(e) => !wasDrag() && press(e, i.id)}>
-                    <div role="rowheader" className="label" data-name=""><StatusIcon status={i.status} /><span className="title">{i.title}</span></div>
-                    {!at && <span role="gridcell" className="undated">No dates yet</span>}
-                    {was && <i className="was" style={{ left: `calc(var(--names) + ${(was.from - origin) * zoom}px)`, width: i.milestone ? 20 * view.scale : (was.to - was.from) * zoom - 2 }} />}
-                    {at && <Bar item={i} start={at.start} len={at.len} zoom={zoom} critical={isCritical(i)} about={about(i, at)} grab={grab} {...m} />}
-                  </div>
-                )
-              })}
-            </div>
-          ))}
         </div>
       </div>
       <div className="tip" ref={tip} hidden={!drag}>
         {dragged && <><b>{range(dragged.start, dragged.len)}</b> · {dragged.len} working {dragged.len === 1 ? 'day' : 'days'}</>}
         {pushed > 0 && <p>Pushes {pushed} {pushed === 1 ? 'item' : 'items'} waiting for it</p>}
-        {launchTo && <p className="bad">Launch moves to {shortDate(toDay(launchTo.start))}, {launchTo.start - launch.start!} working days later</p>}
+        {launchTo && <p className="bad">{s.goal === null ? 'The last item' : 'Launch'} moves to {shortDate(toDay(launchTo.start))}, {launchTo.start - launch!.start!} working days later</p>}
       </div>
       <Toolbar className="tools" aria-label="Gantt tools">
-        <ToggleButton isSelected={s.critical} onChange={showChain}><Chain weight="bold" aria-hidden />What decides launch day</ToggleButton>
+        <ToggleButton isSelected={s.critical} onChange={showChain}><Chain weight="bold" aria-hidden />{s.goal === null ? 'What decides the end date' : 'What decides launch day'}</ToggleButton>
         <Button onPress={today}><Today weight="bold" aria-hidden />Today</Button>
         <Button aria-label="Zoom out" onPress={() => zoomTo(s.zoom / 1.4)}><Minus weight="bold" aria-hidden /></Button>
         <Button aria-label="Zoom in" onPress={() => zoomTo(s.zoom * 1.4)}><Plus weight="bold" aria-hidden /></Button>
@@ -267,7 +286,7 @@ const Scale = memo(function Scale({ last, zoom, undated }: { last: number; zoom:
   }
   return (
     <div className="scale" aria-hidden="true">
-      <div className="corner">{undated > 0 ? `${undated} without dates` : 'Name'}</div>
+      <div className="corner">Name{undated > 0 && <small>{undated} without dates</small>}</div>
       {months.map((m) => <div key={m.day} className="month" style={{ width: m.n * zoom }}><span>{monthName(m.day)}</span></div>)}
       {ticks.map((d) => <i key={d} className={d === TODAY ? 'now' : (d + 3) % 7 > 4 ? 'off' : ''} style={{ left: `calc(var(--names) + ${(d - origin) * zoom}px)`, width: every * zoom }}>{dayNumber(d)}</i>)}
       <i className="now flag" style={{ left: `calc(var(--names) + ${(TODAY - origin + 0.5) * zoom}px)` }}>Today</i>
