@@ -86,6 +86,18 @@ These are from a run with the laptop at full speed. When it slows itself down, t
 
 React 19, TypeScript, Vite and plain CSS. [React Aria](https://react-spectrum.adobe.com/react-aria/) for the controls, [TanStack Table](https://tanstack.com/table) for the list's columns, [TanStack Virtual](https://tanstack.com/virtual) for the rows in every view, [dnd-kit](https://dndkit.com/) for dragging cards and columns, [Phosphor](https://phosphoricons.com/) icons and [Inter](https://rsms.me/inter/). Dragging along the Gantt's time axis is our own code.
 
+## Versions
+
+| | | What changed |
+|---|---|---|
+| 0.5.0 | 24 Dec 2026 | The sidebar, a version history, and the name Steadline |
+| 0.4.0 | 24 Dec 2026 | The full list: edit in place, several sorts, totals, filter suggestions, Ctrl K, CSV in and out, 50,000 items |
+| 0.3.0 | 24 Dec 2026 | A calmer look, a colour for every status and priority, and only the item you’re on moves |
+| 0.2.0 | 24 Dec 2026 | Everything by keyboard, touch, folding screens, phone to 4K |
+| 0.1.0 | 24 Dec 2026 | One plan as a list, a board and a Gantt chart |
+
+Press "What's new" in the sidebar to read the full list in the app.
+
 ## Built with AI
 
 **AI writes fast. I think first, check everything, and own the result.**
